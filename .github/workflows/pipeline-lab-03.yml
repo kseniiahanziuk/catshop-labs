@@ -8,6 +8,7 @@ on:
       - "!lab-03/published.txt"
       - ".github/workflows/pipeline-lab-03.yml"
       - ".github/workflows/_build-and-test.yml"
+      - ".github/workflows/_qa.yml"
       - ".github/actions/**"
   workflow_dispatch:
 
@@ -36,3 +37,34 @@ jobs:
           echo "image:  $IMAGE"
           echo "digest: $DIGEST"
           echo "Published \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # The QA suite is its own reusable workflow: it is told WHICH image to test,
+  # by digest, and does not know or care how that image was built.
+  qa:
+    needs: build-and-test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/_qa.yml
+    with:
+      image: ${{ needs.build-and-test.outputs.image }}@${{ needs.build-and-test.outputs.digest }}
+      context: lab-03
+      python-version: "3.12"
+
+  # Reachable only through QA: if qa fails or is skipped, nothing is recorded.
+  record:
+    needs: [build-and-test, qa]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Write published.txt
+        env:
+          REF: ${{ needs.build-and-test.outputs.image }}@${{ needs.build-and-test.outputs.digest }}
+        run: |
+          mkdir -p lab-03
+          echo "$REF" > lab-03/published.txt
+          echo "Passed QA and recorded: \`$REF\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: published
+          path: lab-03/published.txt
