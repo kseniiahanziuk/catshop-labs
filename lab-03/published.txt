@@ -1,1 +1,1 @@
-ghcr.io/kseniiahanziuk/catshop-lab-03@sha256:8aa5d595eb226149eaa115bb59486c39910af3cf6fc1a602244dbf6340161b08
+ghcr.io/kseniiahanziuk/catshop-lab-03@sha256:e8fe7ac3fed12a7cf25f290f85f4676a1476b5ec5b0c6e8dae0c63aa79bad1dc
