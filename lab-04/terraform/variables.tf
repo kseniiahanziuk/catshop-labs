@@ -1,11 +1,8 @@
-# Set by the workflow as TF_VAR_docker_host. No default on purpose: a default
-# that only works on one laptop is a default that breaks in CI.
 variable "docker_host" {
   description = "Docker engine address, e.g. ssh://user@host or unix:///var/run/docker.sock"
   type        = string
 }
 
-# The one published port the roster gives this space (TF_VAR_port).
 variable "port" {
   description = "Host port the proxy publishes"
   type        = number
@@ -16,7 +13,6 @@ variable "port" {
   }
 }
 
-# The address the proxy binds to on the host (TF_VAR_bind_ip).
 variable "bind_ip" {
   description = "Host address the proxy port is bound to"
   type        = string
@@ -34,8 +30,6 @@ variable "web_count" {
   }
 }
 
-# Set by the course pipeline as TF_VAR_public_url. Empty when run without it,
-# and then the url output falls back to the local bind address.
 variable "public_url" {
   description = "Public URL of this space, if known"
   type        = string

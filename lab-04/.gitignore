@@ -6,23 +6,19 @@
 *.tfstate.*
 .terraform.lock.hcl.bak
 crash.log
+crash.*.log
 
-# The lock Terraform takes on a local state while it runs.
+# State lock
 .terraform.tfstate.lock.info
 
-# Saved plans embed the full configuration and state, secrets included.
+# Saved plans
 *.tfplan
 tfplan
 tfplan.*
 
-# Variable files are where a password typed by hand would end up.
+# Variable files that may contain secrets
 *.tfvars
 *.tfvars.json
 
-# `terraform state pull > state.json` (bonus) — a full copy of the state.
+# Pulled state (bonus)
 state.json
-
-crash.*.log
-
-# .terraform.lock.hcl is NOT ignored on purpose: it pins the exact provider
-# builds, so CI installs the same docker and random providers every run.

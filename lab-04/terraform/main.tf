@@ -17,8 +17,6 @@ provider "docker" {
   host = var.docker_host
 }
 
-# --- images -----------------------------------------------------------------
-
 resource "docker_image" "postgres" {
   name         = "postgres:16-alpine"
   keep_locally = true
@@ -29,8 +27,6 @@ resource "docker_image" "nginx" {
   keep_locally = true
 }
 
-# --- network and storage ----------------------------------------------------
-
 resource "docker_network" "lab04" {
   name = "lab04-net"
 }
@@ -38,8 +34,6 @@ resource "docker_network" "lab04" {
 resource "docker_volume" "pgdata" {
   name = "lab04-pgdata"
 }
-
-# --- database ---------------------------------------------------------------
 
 resource "random_password" "db" {
   length  = 32
@@ -65,12 +59,7 @@ resource "docker_container" "db" {
   networks_advanced {
     name = docker_network.lab04.name
   }
-
-  # No ports block: the database is reachable only by name ("db") from
-  # containers on lab04-net, never from the host or the internet.
 }
-
-# --- web copies -------------------------------------------------------------
 
 resource "docker_container" "web" {
   count = var.web_count
@@ -80,9 +69,6 @@ resource "docker_container" "web" {
   image    = docker_image.nginx.image_id
   restart  = "unless-stopped"
 
-  # The whole nginx.conf, not just conf.d/default.conf: the image's own
-  # nginx.conf starts one worker per host CPU, which a shared box with half a
-  # core and a 512-process limit does not need.
   upload {
     file    = "/etc/nginx/nginx.conf"
     content = file("${path.module}/web.conf")
@@ -92,8 +78,6 @@ resource "docker_container" "web" {
     name = docker_network.lab04.name
   }
 }
-
-# --- proxy ------------------------------------------------------------------
 
 resource "docker_container" "proxy" {
   name    = "proxy"
