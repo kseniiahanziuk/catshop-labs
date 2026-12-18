@@ -2,16 +2,21 @@ name: lab 5
 
 on:
   push:
-    branches: [main]
-    paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml"]
+    # TEMP: lab-05 deploys before the merge; set back to [main] before submitting
+    branches: [main, lab-05]
+    paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml", ".github/workflows/_qa.yml"]
   pull_request:
-    paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml"]
+    paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml", ".github/workflows/_qa.yml"]
   workflow_dispatch:
     inputs:
       clear_space:
         description: "remove every container in my space before the edge is applied"
         type: boolean
         default: false
+      digest:
+        description: "roll back: deploy this digest (sha256:...) without building anything"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -26,12 +31,11 @@ env:
 
 jobs:
   build:
+    if: inputs.digest == ''
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
-    outputs:
-      repo: ${{ steps.meta.outputs.repo }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -59,6 +63,7 @@ jobs:
 
   resolve:
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-24.04
     permissions:
       packages: read
@@ -75,17 +80,25 @@ jobs:
       # The one place the digest is decided; every deploy job gets this value
       - id: pin
         env:
-          REPO: ${{ needs.build.outputs.repo }}
+          WANT: ${{ inputs.digest }}
         run: |
           set -euo pipefail
-          digest=$(docker buildx imagetools inspect "$REPO:${{ github.sha }}" --format '{{json .Manifest.Digest}}' | tr -d '"')
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::could not resolve $REPO:${{ github.sha }}"; exit 1; }
+          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/catshop-lab-05"
+          if [ -n "$WANT" ]; then
+            [[ "$WANT" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be sha256:<64 hex>"; exit 1; }
+            ref="$REPO@$WANT"
+          else
+            ref="$REPO:${{ github.sha }}"
+          fi
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::could not resolve $ref"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "image=$REPO@$digest" >> "$GITHUB_OUTPUT"
           echo "image: \`$REPO@$digest\`" >> "$GITHUB_STEP_SUMMARY"
 
   edge:
     needs: resolve
+    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -161,6 +174,7 @@ jobs:
 
   integration:
     needs: [resolve, edge]
+    if: ${{ !cancelled() && needs.edge.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -211,10 +225,23 @@ jobs:
         run: |
           echo "CAT_GREETING=$TF_VAR_cat_greeting"
           terraform plan -no-color -out tfplan
+          echo "plan says /ready will report config $(terraform show -json tfplan | jq -r '.planned_values.outputs.config.value')"
 
       - name: terraform apply
         if: github.event_name != 'pull_request'
-        run: terraform apply -no-color -auto-approve tfplan
+        env:
+          URL: ${{ steps.cert.outputs.url }}
+        run: |
+          # What a user sees during the apply: /health every 0.5s
+          base="${URL%/}/${{ github.job }}"
+          ( while :; do echo "$(date +%T) $(curl -s -o /dev/null -m 2 -w '%{http_code}' "$base/health")"; sleep 0.5; done ) > during.log &
+          poller=$!
+          start=$(date +%s)
+          terraform apply -no-color -auto-approve tfplan
+          echo "apply took $(( $(date +%s) - start ))s"
+          kill "$poller"
+          echo "/health while applying:"; awk '{print $2}' during.log | sort | uniq -c
+          grep -v ' 200$' during.log | head -20 || true
 
       - name: the environment answers
         id: probe
@@ -234,6 +261,9 @@ jobs:
           [ "$code" = 200 ] || { echo "::error::$base/ready answered $code"; cat ready.json || true; exit 1; }
           jq -c '{env, config, greeting, log_level, secret, database, store}' ready.json
           config=$(jq -r .config ready.json)
+          planned=$(terraform output -raw config)
+          echo "terraform said $planned, /ready says $config"
+          [ "$planned" = "$config" ] || echo "::warning::the terraform fingerprint and /ready disagree"
           echo "config=$config" >> "$GITHUB_OUTPUT"
 
           running=$(curl -fsS "$base/version" | jq -r .digest)
@@ -250,9 +280,33 @@ jobs:
           fi
           echo "$base: config $config, digest $running, $copies copies" >> "$GITHUB_STEP_SUMMARY"
 
+  # bonus: the lab 3 suite, against the integration deployment, gates prod
+  qa:
+    needs: [edge, integration]
+    if: ${{ !cancelled() && needs.integration.result == 'success' && github.event_name != 'pull_request' }}
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/_qa.yml
+    with:
+      base-url: ${{ needs.edge.outputs.url }}/integration
+      env-name: integration
+      context: lab-05
+      requirements: qa/requirements-qa.txt
+
+  # bonus: an environment that deploys nothing, only a human gate
+  review:
+    needs: qa
+    if: ${{ !cancelled() && needs.qa.result == 'success' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    environment: review
+    steps:
+      - run: echo "integration passed QA and was reviewed; prod may go" >> "$GITHUB_STEP_SUMMARY"
+
   prod:
-    needs: [resolve, edge, integration]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [resolve, edge, integration, qa, review]
+    # TEMP: lab-05 allowed before the merge; set back to main only before submitting
+    if: ${{ !cancelled() && needs.review.result == 'success' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/lab-05') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
