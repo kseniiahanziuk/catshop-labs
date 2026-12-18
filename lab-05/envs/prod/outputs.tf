@@ -12,3 +12,8 @@ output "copies" {
   description = "Application copies behind the proxy"
   value       = module.stack.copies
 }
+
+output "config" {
+  description = "The hash /ready will report, known at plan time"
+  value       = module.stack.config
+}
