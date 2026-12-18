@@ -2,7 +2,8 @@ name: lab 5
 
 on:
   push:
-    branches: [main]
+    # TEMP: lab-06 deploys before the merge; set back to [main] before submitting
+    branches: [main, lab-06]
     paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml", ".github/workflows/_qa.yml"]
   pull_request:
     paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml", ".github/workflows/_qa.yml"]
@@ -273,6 +274,15 @@ jobs:
           copies=$(for _ in $(seq 10); do curl -fsS -H 'Connection: close' "$base/whoami" | jq -r .instance; done | sort -u | grep -c .)
           [ "$copies" -ge 2 ] || { echo "::error::only $copies copy answered /whoami"; exit 1; }
 
+          # One request, on purpose a 500, followed through every log line it wrote
+          rid="trace-${{ github.run_id }}-${{ github.job }}"
+          curl -s -o /dev/null -w "/boom with X-Request-ID $rid: %{http_code}\n" -H "X-Request-ID: $rid" "$base/boom"
+          sleep 1
+          for c in $(docker ps --format '{{.Names}}' --filter "name=^app-${{ github.job }}-"); do
+            docker logs "$c" 2>&1 | grep -F "$rid" || true
+          done
+          echo "/metrics/0 from the internet: $(curl -s -o /dev/null -w '%{http_code}' "$base/metrics/0")"
+
           if [ -n "$INTEGRATION_CONFIG" ]; then
             echo "integration config $INTEGRATION_CONFIG, prod config $config"
             [ "$INTEGRATION_CONFIG" != "$config" ] || { echo "::error::same config hash: one environment wearing two names"; exit 1; }
@@ -304,7 +314,8 @@ jobs:
 
   prod:
     needs: [resolve, edge, integration, qa, review]
-    if: ${{ !cancelled() && needs.review.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    # TEMP: lab-06 allowed before the merge; set back to main only before submitting
+    if: ${{ !cancelled() && needs.review.result == 'success' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/lab-06') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -321,3 +332,32 @@ jobs:
       run:
         working-directory: lab-05/envs/${{ github.job }}
     steps: *deploy
+
+  # What the platform took: it scrapes every 30s and hides the last 30s
+  scrape:
+    needs: [edge, prod]
+    if: ${{ !cancelled() && needs.prod.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: the platform has all four copies
+        env:
+          LOGIN: ${{ github.repository_owner }}
+          URL: ${{ needs.edge.outputs.url }}
+        run: |
+          set -euo pipefail
+          echo "/health from the internet: $(curl -s -o /dev/null -w '%{http_code}' "$URL/health")"
+          for e in integration prod; do
+            echo "/$e/metrics/0 from the internet: $(curl -s -o /dev/null -w '%{http_code}' "$URL/$e/metrics/0")"
+          done
+          q='scrape_samples_scraped{student="'"$LOGIN"'"}'
+          n=0
+          for _ in $(seq 12); do
+            sleep 15
+            curl -s -G https://grizik.tech/obs/api/v1/query --data-urlencode "query=$q" > samples.json
+            n=$(jq '[.data.result[] | select((.value[1] | tonumber) > 0)] | length' samples.json)
+            [ "$n" -ge 4 ] && break
+          done
+          jq -r '.data.result[] | "\(.metric.env) copy \(.metric.copy): scrape_samples_scraped \(.value[1])"' samples.json | sort
+          curl -s https://grizik.tech/obs/api/v1/targets \
+            | jq -r --arg s "$LOGIN" '.data.activeTargets[] | select(.labels.student == $s) | "\(.scrapeUrl)  \(.health)  \(.lastError)"' | sort
+          [ "$n" -ge 4 ] || { echo "::error::only $n of 4 targets returned samples"; exit 1; }
