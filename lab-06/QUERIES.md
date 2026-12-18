@@ -20,9 +20,7 @@ sum by (env) (rate(app_requests_total{student="kseniiahanziuk"}[10m]))
 {env="prod"}         last 0.004721  (0.47 %)   median 0.004222   max 0.1667
 ```
 
-Both are the `/boom` 500s and nothing else: five on purpose per environment over the traffic run,
-plus the pipeline's one trace request. The `/nope` 404s are `route="unmatched"` and do not count as
-errors. The early maxima (prod 16.7 %) are the pipeline's single `/boom` divided by the handful of
+Both are the /boom 500s and nothing else: five on purpose per environment during the traffic run. The pipeline's own trace /boom is older than the 10-minute window, so it is not in the last value; it is the early spike below. The `/nope` 404s are `route="unmatched"` and do not count as errors. The early maxima (prod 16.7 %) are the pipeline's single `/boom` divided by the handful of
 requests before the traffic started: a ratio over almost no traffic.
 
 ![error rate](images/error-rate.png)
