@@ -36,6 +36,11 @@ on:
         description: "clear my space first (only if you deployed lab 4 before 9 Dec)"
         type: boolean
         default: false
+      bonus:
+        description: "none = the normal run · drift = stop web-1, then repair · state-keys = state key names only · destroy = tear the stack down"
+        type: choice
+        options: [none, drift, state-keys, destroy]
+        default: none
 
 permissions:
   contents: read
@@ -43,6 +48,7 @@ permissions:
 
 jobs:
   deploy:
+    if: ${{ !inputs.bonus || inputs.bonus == 'none' }}
     uses: kse-ci-cd-basics-course/catshop-grader/.github/workflows/lab-04-deploy.yml@v1
     with:
       # Where the Terraform is, and what the state is called. The state name is
@@ -84,3 +90,126 @@ jobs:
         with:
           section: config
           path: lab-04
+
+  # bonus: drift
+  drift:
+    name: "bonus · drift: stop web-1"
+    if: ${{ inputs.bonus == 'drift' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with:
+          signer: https://grizik.tech
+
+      - name: before
+        env:
+          URL: ${{ steps.cert.outputs.url }}
+        run: |
+          docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+          for _ in $(seq 10); do curl -s -H 'Connection: close' "${URL%/}/whoami"; done | sort | uniq -c
+
+      - name: stop web-1 behind Terraform's back
+        run: |
+          docker stop web-1
+          docker ps -a --format 'table {{.Names}}\t{{.Status}}'
+
+      - name: what the users see while web-1 is down
+        env:
+          URL: ${{ steps.cert.outputs.url }}
+        run: |
+          echo "/health x20:"
+          for _ in $(seq 20); do curl -s -o /dev/null -w '%{http_code} ' -H 'Connection: close' "${URL%/}/health"; done
+          echo
+          echo "/whoami x10:"
+          for _ in $(seq 10); do curl -s -H 'Connection: close' "${URL%/}/whoami"; done | sort | uniq -c
+
+  repair:
+    needs: drift
+    uses: kse-ci-cd-basics-course/catshop-grader/.github/workflows/lab-04-deploy.yml@v1
+    with:
+      path: lab-04
+      state_name: lab-04
+      state_audience: catshop-tfstate
+      tf_http_username: oidc
+      mode: apply
+
+  # bonus: the state is a secret (key names only)
+  state-keys:
+    name: "bonus · state keys"
+    if: ${{ inputs.bonus == 'state-keys' }}
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: lab-04/terraform
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with:
+          signer: https://grizik.tech
+          validate: false
+          wait_for_slot: false
+
+      - id: state
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-04
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: |
+          terraform init -no-color \
+            -backend-config="address=${{ steps.state.outputs.address }}" \
+            -backend-config="lock_address=${{ steps.state.outputs.lock_address }}" \
+            -backend-config="unlock_address=${{ steps.state.outputs.lock_address }}"
+
+      - name: key names only, never values
+        run: |
+          terraform state pull > state.json
+          echo "resources:"
+          jq -r '.resources[] | "  \(.type).\(.name)"' state.json
+          echo "attribute keys:"
+          jq -c '[.resources[].instances[].attributes | keys] | flatten | unique' state.json
+          echo "random_password.db result length:"
+          jq -r '.resources[] | select(.type == "random_password") | .instances[0].attributes.result | length' state.json
+          echo "docker_container.db env names:"
+          jq -r '.resources[] | select(.type == "docker_container" and .name == "db") | .instances[0].attributes.env[] | split("=")[0]' state.json
+
+      - name: remove the copy
+        if: always()
+        run: rm -f state.json
+
+  # section 2: terraform destroy
+  destroy:
+    if: ${{ inputs.bonus == 'destroy' }}
+    uses: kse-ci-cd-basics-course/catshop-grader/.github/workflows/lab-04-deploy.yml@v1
+    with:
+      path: lab-04
+      state_name: lab-04
+      state_audience: catshop-tfstate
+      tf_http_username: oidc
+      mode: plan
+      destroy: true
+
+  after-destroy:
+    name: "destroy · what is left"
+    needs: destroy
+    runs-on: ubuntu-24.04
+    steps:
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with:
+          signer: https://grizik.tech
+
+      - name: nothing left behind
+        run: |
+          echo "containers:"; docker ps -a --format '  {{.Names}}  {{.Status}}'
+          echo "networks:";   docker network ls --format '  {{.Name}}' | grep -v -E '^\s+(bridge|host|none)$' || true
+          echo "volumes:";    docker volume ls --format '  {{.Name}}'

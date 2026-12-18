@@ -6,3 +6,19 @@
 *.tfstate.*
 .terraform.lock.hcl.bak
 crash.log
+crash.*.log
+
+# State lock
+.terraform.tfstate.lock.info
+
+# Saved plans
+*.tfplan
+tfplan
+tfplan.*
+
+# Variable files that may contain secrets
+*.tfvars
+*.tfvars.json
+
+# Pulled state (bonus)
+state.json
