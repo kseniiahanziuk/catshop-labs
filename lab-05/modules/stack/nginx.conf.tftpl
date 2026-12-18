@@ -21,6 +21,19 @@ http {
     server {
         listen 80;
 
+        # One route per copy, from the same list as the upstream
+%{ for i, name in upstreams ~}
+        location = /metrics/${i} {
+            set $copy ${name};
+            proxy_pass http://$copy:8080/metrics;
+        }
+%{ endfor ~}
+
+        # No other way to /metrics: not a missing copy, not the load-balanced one
+        location ~ ^/metrics {
+            return 404 "no such copy\n";
+        }
+
         location / {
             proxy_pass http://app;
 
