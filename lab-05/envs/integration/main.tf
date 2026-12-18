@@ -31,3 +31,12 @@ module "stack" {
   db_password  = var.db_password
   app_secret   = var.app_secret
 }
+
+# The old image resource deleted the image on replace; forget it, keep the image
+removed {
+  from = module.stack.docker_image.app
+
+  lifecycle {
+    destroy = false
+  }
+}

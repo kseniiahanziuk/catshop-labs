@@ -20,8 +20,11 @@ resource "docker_image" "nginx" {
   keep_locally = true
 }
 
-resource "docker_image" "app" {
-  name = var.image
+# Both environments share one engine: an old digest can still be running in the
+# other environment, so Terraform must never delete it
+resource "docker_image" "release" {
+  name         = var.image
+  keep_locally = true
 }
 
 resource "docker_network" "env" {
@@ -58,7 +61,7 @@ resource "docker_container" "app" {
 
   name     = "app-${var.env}-${count.index}"
   hostname = "app-${var.env}-${count.index}"
-  image    = docker_image.app.image_id
+  image    = docker_image.release.image_id
   restart  = "unless-stopped"
 
   env = [
