@@ -2,8 +2,7 @@ name: lab 5
 
 on:
   push:
-    # TEMP: lab-06 deploys before the merge; set back to [main] before submitting
-    branches: [main, lab-06]
+    branches: [main]
     paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml", ".github/workflows/_qa.yml"]
   pull_request:
     paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml", ".github/workflows/_qa.yml"]
@@ -314,8 +313,7 @@ jobs:
 
   prod:
     needs: [resolve, edge, integration, qa, review]
-    # TEMP: lab-06 allowed before the merge; set back to main only before submitting
-    if: ${{ !cancelled() && needs.review.result == 'success' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/lab-06') }}
+    if: ${{ !cancelled() && needs.review.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
