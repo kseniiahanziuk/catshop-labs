@@ -11,6 +11,8 @@ it. So this file's job is to make that difference visible:
     /version   WHICH BYTES        the digest this image was deployed as
     /visits    OUR state          a counter, in this environment's own database
     /cats      the shop           the catalogue, with this environment's greeting
+    /metrics   HOW IT IS DOING    requests by route and status, errors, latency
+    /boom      A 500 ON PURPOSE   so the error counter is seen to move
 
 Nothing here reads a file to decide how to behave and nothing here knows the
 name of a machine. Everything comes from the environment, which is the whole
@@ -20,14 +22,30 @@ Do not change this file in lab 5. Lab 6 changes it, and that is lab 6.
 """
 import hashlib
 import json
+import logging
 import os
+import re
 import socket
 import time
+import uuid
 from pathlib import Path
 
-from flask import Flask, jsonify, request
+import flask.cli
+from flask import Flask, Response, g, has_request_context, jsonify, request
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    Counter,
+    Histogram,
+    disable_created_metrics,
+    generate_latest,
+)
+from werkzeug.exceptions import HTTPException
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder=None)
+
+# Every stdout line is ours and JSON: no werkzeug access log, no banner
+logging.getLogger("werkzeug").disabled = True
+flask.cli.show_server_banner = lambda *args, **kwargs: None
 
 # ── what the environment decides ─────────────────────────────────────────────
 # The name of the environment. Deliberately NOT part of the configuration hash
@@ -102,6 +120,35 @@ def config_hash():
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
+# ── what it says about itself ────────────────────────────────────────────────
+LEVELS = {"debug": 10, "info": 20, "warn": 30, "warning": 30, "error": 40}
+MIN_LEVEL = LEVELS.get(LOG_LEVEL.lower(), 20)
+INSTANCE = os.environ.get("INSTANCE_ID", socket.gethostname())
+REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def log(level, msg, **fields):
+    """One JSON object per line, with the request id when there is a request."""
+    if LEVELS.get(level, 20) < MIN_LEVEL:
+        return
+    line = {"ts": round(time.time(), 3), "level": level, "msg": msg, "env": APP_ENV, "instance": INSTANCE}
+    if has_request_context() and g.get("request_id"):
+        line["request_id"] = g.request_id
+    line.update(fields)
+    print(json.dumps(line), flush=True)
+
+
+disable_created_metrics()
+
+# Most answers here take 1-10 ms; the defaults start at 5 ms and would put
+# nearly every request in the first bucket, so the low end is finer
+BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5)
+
+REQUESTS = Counter("app_requests_total", "Requests served.", ["route", "status"])
+ERRORS = Counter("app_errors_total", "Requests that answered 5xx.", ["route"])
+LATENCY = Histogram("app_request_seconds", "Request latency.", buckets=BUCKETS)
+
+
 # ── storage ──────────────────────────────────────────────────────────────────
 def _db():
     import psycopg
@@ -118,12 +165,12 @@ def init_db():
                     "CREATE TABLE IF NOT EXISTS visits ("
                     "  id serial PRIMARY KEY, at timestamptz DEFAULT now())"
                 )
-            print(f"db ready after {attempt} attempt(s)", flush=True)
+            log("info", "db ready", attempts=attempt)
             return True
         except Exception as exc:  # noqa: BLE001 — any driver error means "not yet"
-            print(f"db not ready ({attempt}/{DB_RETRIES}): {exc}", flush=True)
+            log("warn", "db not ready", attempt=attempt, of=DB_RETRIES, error=str(exc)[:200])
             time.sleep(1)
-    print("giving up on the database — /visits will answer 503", flush=True)
+    log("error", "giving up on the database, /visits will answer 503")
     return False
 
 
@@ -141,7 +188,53 @@ def bump_file():
     return n
 
 
+# ── every request ────────────────────────────────────────────────────────────
+@app.before_request
+def start_request():
+    given = request.headers.get("X-Request-ID", "")
+    g.request_id = given if REQUEST_ID.match(given) else uuid.uuid4().hex
+    g.started = time.perf_counter()
+
+
+@app.after_request
+def finish_request(response):
+    response.headers["X-Request-ID"] = g.request_id
+    # The route and never the path: /cats?page=7 and /nope stay bounded
+    route = request.url_rule.rule if request.url_rule else "unmatched"
+    if route == "/metrics":
+        return response
+    took = time.perf_counter() - g.started
+    status = response.status_code
+    REQUESTS.labels(route=route, status=str(status)).inc()
+    LATENCY.observe(took)
+    if status >= 500:
+        ERRORS.labels(route=route).inc()
+    log("error" if status >= 500 else "info", "request finished",
+        method=request.method, route=route, status=status, ms=round(took * 1000, 2))
+    return response
+
+
+@app.errorhandler(Exception)
+def unhandled(exc):
+    # A 404 or 405 stays what it is; only real failures become 500
+    if isinstance(exc, HTTPException):
+        return exc
+    log("error", "unhandled exception", error=type(exc).__name__, detail=str(exc)[:200])
+    return jsonify(error="internal error", request_id=g.get("request_id")), 500
+
+
 # ── routes ───────────────────────────────────────────────────────────────────
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), mimetype=CONTENT_TYPE_LATEST)
+
+
+@app.get("/boom")
+def boom():
+    """A 500 on purpose, so the error counter is seen to move."""
+    raise RuntimeError("boom on purpose")
+
+
 @app.get("/health")
 def health():
     """Liveness. Says nothing about the database, on purpose."""
@@ -205,7 +298,10 @@ def visits():
 @app.get("/cats")
 def cats():
     """The shop. Paged by a number the environment chose."""
-    page = max(1, int(request.args.get("page", "1")))
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except ValueError:
+        return jsonify(error="page must be a number"), 400
     start = (page - 1) * CATS_PER_PAGE
     return jsonify(
         greeting=CAT_GREETING,
@@ -221,11 +317,12 @@ if __name__ == "__main__":
     if DATABASE_URL:
         init_db()
     port = int(os.environ.get("PORT", "8080"))
-    print(
-        f"catshop up on {port} env={APP_ENV} config={config_hash()} "
-        f"store={'postgres' if DATABASE_URL else COUNTER_FILE}",
-        flush=True,
-    )
+    # Every route starts at zero errors, so an error rate is 0 and not absent
+    for rule in app.url_map.iter_rules():
+        if rule.endpoint != "metrics":
+            ERRORS.labels(route=rule.rule)
+    log("info", "catshop up", port=port, config=config_hash(),
+        store="postgres" if DATABASE_URL else str(COUNTER_FILE))
     # Threaded, single process. One process is why a counter in memory is a
     # counter, which matters the moment lab 6 adds one.
     app.run(host="0.0.0.0", port=port, threaded=True)
