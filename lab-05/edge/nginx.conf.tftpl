@@ -1,0 +1,66 @@
+worker_processes 1;
+
+events {
+    worker_connections 256;
+}
+
+http {
+    access_log /dev/stdout;
+    error_log  /dev/stderr warn;
+
+    # Docker DNS: an environment that does not exist yet is a 502, not a failed start
+    resolver 127.0.0.11 valid=2s ipv6=off;
+
+    # Keep a request id the caller sent; make one only when there is none
+    map $http_x_request_id $req_id {
+        default $http_x_request_id;
+        ""      $request_id;
+    }
+
+    server {
+        listen 80;
+        default_type text/plain;
+
+        # Caddy health-checks this before it routes anything
+        location = /health {
+            access_log off;
+            return 200 "ok\n";
+        }
+
+        # Metrics for the scraper only: it calls the loopback port directly,
+        # anything from the internet came through Caddy and carries X-Forwarded-For
+        location ~ ^/(${join("|", envs)})/metrics/([0-9]+)$ {
+            if ($http_x_forwarded_for != "") {
+                return 403;
+            }
+            set $upstream proxy-$1;
+            rewrite ^/[^/]+/metrics/([0-9]+)$ /metrics/$1 break;
+            proxy_pass http://$upstream:80;
+            proxy_connect_timeout 2s;
+        }
+
+        # Any other metrics path is refused, including the load-balanced one
+        location ~ ^/(${join("|", envs)})/metrics {
+            return 404 "not here\n";
+        }
+
+%{ for env in envs ~}
+        location /${env}/ {
+            set $upstream proxy-${env};
+            # proxy_pass with a variable does not strip the prefix by itself
+            rewrite ^/${env}/(.*)$ /$1 break;
+            proxy_pass http://$upstream:80;
+
+            proxy_connect_timeout 2s;
+            proxy_set_header Host $host;
+            proxy_set_header X-Request-ID $req_id;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Prefix /${env};
+        }
+
+%{ endfor ~}
+        location / {
+            return 404 "no such environment\n";
+        }
+    }
+}

@@ -1,0 +1,361 @@
+name: lab 5
+
+on:
+  push:
+    branches: [main]
+    paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml", ".github/workflows/_qa.yml"]
+  pull_request:
+    paths: ["lab-05/**", "!lab-05/*.md", ".github/workflows/lab-05.yml", ".github/workflows/_qa.yml"]
+  workflow_dispatch:
+    inputs:
+      clear_space:
+        description: "remove every container in my space before the edge is applied"
+        type: boolean
+        default: false
+      digest:
+        description: "roll back: deploy this digest (sha256:...) without building anything"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('lab-05-pr-{0}', github.ref) || 'lab-05-deploy' }}
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+
+jobs:
+  build:
+    if: inputs.digest == ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - id: meta
+        run: echo "repo=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/catshop-lab-05" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: lab-05/app
+          push: true
+          tags: ${{ steps.meta.outputs.repo }}:${{ github.sha }}
+          build-args: GIT_SHA=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=lab-05
+          cache-to: type=gha,scope=lab-05,mode=max
+
+  resolve:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: read
+    outputs:
+      image: ${{ steps.pin.outputs.image }}
+      digest: ${{ steps.pin.outputs.digest }}
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The one place the digest is decided; every deploy job gets this value
+      - id: pin
+        env:
+          WANT: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/catshop-lab-05"
+          if [ -n "$WANT" ]; then
+            [[ "$WANT" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be sha256:<64 hex>"; exit 1; }
+            ref="$REPO@$WANT"
+          else
+            ref="$REPO:${{ github.sha }}"
+          fi
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::could not resolve $ref"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image=$REPO@$digest" >> "$GITHUB_OUTPUT"
+          echo "image: \`$REPO@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+  edge:
+    needs: resolve
+    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      url: ${{ steps.base.outputs.url }}
+    defaults:
+      run:
+        working-directory: lab-05/edge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with:
+          signer: https://grizik.tech
+
+      - id: base
+        env:
+          URL: ${{ steps.cert.outputs.url }}
+        run: echo "url=${URL%/}" >> "$GITHUB_OUTPUT"
+
+      # Lab 4 holds the one port; its containers have exactly these names
+      - name: free the port from lab 4
+        if: github.event_name != 'pull_request'
+        run: |
+          docker ps -aq --filter name='^/?(proxy|db|web-[0-9]+)$' | xargs -r docker rm -f
+          docker ps -a --format '{{.Names}}  {{.Status}}'
+
+      - name: clear my space
+        if: inputs.clear_space
+        run: |
+          docker ps -aq | xargs -r docker rm -f
+          docker ps -a
+
+      - id: state
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-05-edge
+
+      - run: |
+          terraform init -no-color -reconfigure \
+            -backend-config="address=${{ steps.state.outputs.address }}" \
+            -backend-config="lock_address=${{ steps.state.outputs.lock_address }}" \
+            -backend-config="unlock_address=${{ steps.state.outputs.lock_address }}"
+
+      - run: terraform plan -no-color -out tfplan
+
+      - if: github.event_name != 'pull_request'
+        run: terraform apply -no-color -auto-approve tfplan
+
+      - name: the front door answers
+        if: github.event_name != 'pull_request'
+        env:
+          URL: ${{ steps.base.outputs.url }}
+        run: |
+          code=000
+          for _ in $(seq 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/health" || true)
+            [ "$code" = 200 ] && break
+            sleep 2
+          done
+          echo "/health: $code"
+          [ "$code" = 200 ]
+          for e in integration prod; do
+            echo "/$e/health: $(curl -s -o /dev/null -w '%{http_code}' "$URL/$e/health")"
+          done
+
+  integration:
+    needs: [resolve, edge]
+    if: ${{ !cancelled() && needs.edge.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    environment:
+      name: integration
+      url: ${{ needs.edge.outputs.url }}/integration/
+    outputs:
+      config: ${{ steps.probe.outputs.config }}
+    env:
+      INTEGRATION_CONFIG: ""
+    defaults:
+      run:
+        working-directory: lab-05/envs/${{ github.job }}
+    steps: &deploy
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with:
+          signer: https://grizik.tech
+
+      - id: state
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-05-${{ github.job }}
+
+      - run: |
+          terraform init -no-color -reconfigure \
+            -backend-config="address=${{ steps.state.outputs.address }}" \
+            -backend-config="lock_address=${{ steps.state.outputs.lock_address }}" \
+            -backend-config="unlock_address=${{ steps.state.outputs.lock_address }}"
+
+      - name: terraform plan
+        env:
+          TF_VAR_image: ${{ needs.resolve.outputs.image }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_app_secret: ${{ secrets.APP_SECRET }}
+          TF_VAR_cat_greeting: ${{ vars.CAT_GREETING }}
+          TF_VAR_registry_user: ${{ github.actor }}
+          TF_VAR_registry_token: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "CAT_GREETING=$TF_VAR_cat_greeting"
+          terraform plan -no-color -out tfplan
+          echo "plan says /ready will report config $(terraform show -json tfplan | jq -r '.planned_values.outputs.config.value')"
+
+      - name: terraform apply
+        if: github.event_name != 'pull_request'
+        env:
+          URL: ${{ steps.cert.outputs.url }}
+        run: |
+          # What a user sees during the apply: /health every 0.5s
+          base="${URL%/}/${{ github.job }}"
+          ( while :; do echo "$(date +%T) $(curl -s -o /dev/null -m 2 -w '%{http_code}' "$base/health")"; sleep 0.5; done ) > during.log &
+          poller=$!
+          start=$(date +%s)
+          terraform apply -no-color -auto-approve tfplan
+          echo "apply took $(( $(date +%s) - start ))s"
+          kill "$poller"
+          echo "/health while applying:"; awk '{print $2}' during.log | sort | uniq -c
+          grep -v ' 200$' during.log | head -20 || true
+
+      - name: the environment answers
+        id: probe
+        if: github.event_name != 'pull_request'
+        env:
+          URL: ${{ steps.cert.outputs.url }}
+          DIGEST: ${{ needs.resolve.outputs.digest }}
+        run: |
+          set -euo pipefail
+          base="${URL%/}/${{ github.job }}"
+          code=000
+          for _ in $(seq 45); do
+            code=$(curl -s -o ready.json -w '%{http_code}' "$base/ready" || true)
+            [ "$code" = 200 ] && break
+            sleep 2
+          done
+          [ "$code" = 200 ] || { echo "::error::$base/ready answered $code"; cat ready.json || true; exit 1; }
+          jq -c '{env, config, greeting, log_level, secret, database, store}' ready.json
+          config=$(jq -r .config ready.json)
+          planned=$(terraform output -raw config)
+          echo "terraform said $planned, /ready says $config"
+          [ "$planned" = "$config" ] || echo "::warning::the terraform fingerprint and /ready disagree"
+          echo "config=$config" >> "$GITHUB_OUTPUT"
+
+          running=$(curl -fsS "$base/version" | jq -r .digest)
+          echo "running digest: $running"
+          [ "$running" = "$DIGEST" ] || { echo "::error::running $running, expected $DIGEST"; exit 1; }
+
+          for _ in $(seq 10); do curl -fsS -H 'Connection: close' "$base/whoami" | jq -r .instance; done | sort | uniq -c
+          copies=$(for _ in $(seq 10); do curl -fsS -H 'Connection: close' "$base/whoami" | jq -r .instance; done | sort -u | grep -c .)
+          [ "$copies" -ge 2 ] || { echo "::error::only $copies copy answered /whoami"; exit 1; }
+
+          # One request, on purpose a 500, followed through every log line it wrote
+          rid="trace-${{ github.run_id }}-${{ github.job }}"
+          curl -s -o /dev/null -w "/boom with X-Request-ID $rid: %{http_code}\n" -H "X-Request-ID: $rid" "$base/boom"
+          sleep 1
+          for c in $(docker ps --format '{{.Names}}' --filter "name=^app-${{ github.job }}-"); do
+            docker logs "$c" 2>&1 | grep -F "$rid" || true
+          done
+          echo "/metrics/0 from the internet: $(curl -s -o /dev/null -w '%{http_code}' "$base/metrics/0")"
+
+          if [ -n "$INTEGRATION_CONFIG" ]; then
+            echo "integration config $INTEGRATION_CONFIG, prod config $config"
+            [ "$INTEGRATION_CONFIG" != "$config" ] || { echo "::error::same config hash: one environment wearing two names"; exit 1; }
+          fi
+          echo "$base: config $config, digest $running, $copies copies" >> "$GITHUB_STEP_SUMMARY"
+
+  # bonus: the lab 3 suite, against the integration deployment, gates prod
+  qa:
+    needs: [edge, integration]
+    if: ${{ !cancelled() && needs.integration.result == 'success' && github.event_name != 'pull_request' }}
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/_qa.yml
+    with:
+      base-url: ${{ needs.edge.outputs.url }}/integration
+      env-name: integration
+      context: lab-05
+      requirements: qa/requirements-qa.txt
+
+  # bonus: an environment that deploys nothing, only a human gate
+  review:
+    needs: qa
+    if: ${{ !cancelled() && needs.qa.result == 'success' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    environment: review
+    steps:
+      - run: echo "integration passed QA and was reviewed; prod may go" >> "$GITHUB_STEP_SUMMARY"
+
+  prod:
+    needs: [resolve, edge, integration, qa, review]
+    if: ${{ !cancelled() && needs.review.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    environment:
+      name: prod
+      url: ${{ needs.edge.outputs.url }}/prod/
+    outputs:
+      config: ${{ steps.probe.outputs.config }}
+    env:
+      INTEGRATION_CONFIG: ${{ needs.integration.outputs.config }}
+    defaults:
+      run:
+        working-directory: lab-05/envs/${{ github.job }}
+    steps: *deploy
+
+  # What the platform took: it scrapes every 30s and hides the last 30s
+  scrape:
+    needs: [edge, prod]
+    if: ${{ !cancelled() && needs.prod.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: the platform has all four copies
+        env:
+          LOGIN: ${{ github.repository_owner }}
+          URL: ${{ needs.edge.outputs.url }}
+        run: |
+          set -euo pipefail
+          echo "/health from the internet: $(curl -s -o /dev/null -w '%{http_code}' "$URL/health")"
+          for e in integration prod; do
+            echo "/$e/metrics/0 from the internet: $(curl -s -o /dev/null -w '%{http_code}' "$URL/$e/metrics/0")"
+          done
+          q='scrape_samples_scraped{student="'"$LOGIN"'"}'
+          n=0
+          for _ in $(seq 12); do
+            sleep 15
+            curl -s -G https://grizik.tech/obs/api/v1/query --data-urlencode "query=$q" > samples.json
+            n=$(jq '[.data.result[] | select((.value[1] | tonumber) > 0)] | length' samples.json)
+            [ "$n" -ge 4 ] && break
+          done
+          jq -r '.data.result[] | "\(.metric.env) copy \(.metric.copy): scrape_samples_scraped \(.value[1])"' samples.json | sort
+          curl -s https://grizik.tech/obs/api/v1/targets \
+            | jq -r --arg s "$LOGIN" '.data.activeTargets[] | select(.labels.student == $s) | "\(.scrapeUrl)  \(.health)  \(.lastError)"' | sort
+          [ "$n" -ge 4 ] || { echo "::error::only $n of 4 targets returned samples"; exit 1; }
