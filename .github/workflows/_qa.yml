@@ -1,0 +1,73 @@
+name: _qa
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Image to test, as name@sha256:digest (stands up the compose stack)
+        type: string
+        default: ""
+      base-url:
+        description: A deployed environment to test instead of an image
+        type: string
+        default: ""
+      env-name:
+        description: Environment name /ready must report (deployed mode)
+        type: string
+        default: ""
+      context:
+        description: Folder that holds qa/ and the requirements files
+        type: string
+        required: true
+      requirements:
+        description: Requirements files, relative to context
+        type: string
+        default: requirements.txt requirements-dev.txt
+      python-version:
+        description: Python used to run the suite
+        type: string
+        default: "3.12"
+
+jobs:
+  qa:
+    runs-on: ubuntu-24.04
+    env:
+      QA_IMAGE: ${{ inputs.image }}
+      QA_BASE_URL: ${{ inputs.base-url || 'http://localhost:8080' }}
+      QA_ENV: ${{ inputs.env-name }}
+      COMPOSE_FILE: ${{ inputs.context }}/qa/compose.qa.yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py${{ inputs.python-version }}-${{ hashFiles(format('{0}/requirements*.txt', inputs.context), format('{0}/qa/requirements*.txt', inputs.context)) }}
+          restore-keys: |
+            pip-${{ runner.os }}-py${{ inputs.python-version }}-
+      - uses: ./.github/actions/python-env
+        with:
+          python-version: ${{ inputs.python-version }}
+          working-directory: ${{ inputs.context }}
+          requirements: ${{ inputs.requirements }}
+      - uses: docker/login-action@v3
+        if: inputs.base-url == ''
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull the published image
+        if: inputs.base-url == ''
+        run: docker pull "$QA_IMAGE"
+      - name: Stand up the QA stack
+        if: inputs.base-url == ''
+        run: docker compose -f "$COMPOSE_FILE" up -d --wait
+      - name: Run the QA suite
+        run: |
+          echo "testing $QA_BASE_URL"
+          python -m pytest "${{ inputs.context }}/qa" -q
+      - name: Stack logs
+        if: failure() && inputs.base-url == ''
+        run: docker compose -f "$COMPOSE_FILE" logs
+      - name: Tear down the QA stack
+        if: always() && inputs.base-url == ''
+        run: docker compose -f "$COMPOSE_FILE" down -v
